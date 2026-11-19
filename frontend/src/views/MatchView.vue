@@ -21,8 +21,16 @@
       <!-- 图片上传（v3.6.0：1-3 张多图综合评分） -->
       <div class="panel-section panel-section--upload">
         <label class="panel-label">上传图片 <span class="label-badge">图像匹配</span></label>
-        <div class="upload-area" @click="triggerUpload">
-          <input ref="fileInput" type="file" accept=".jpg,.jpeg,.png,.gif,.webp" @change="handleFileSelected" style="display:none" />
+        <div
+          class="upload-area"
+          :class="{ 'is-dragging': isDragging }"
+          @click="triggerUpload"
+          @dragenter.prevent="onDragEnter"
+          @dragover.prevent="onDragOver"
+          @dragleave.prevent="onDragLeave"
+          @drop.prevent="onDrop"
+        >
+          <input ref="fileInput" type="file" accept=".jpg,.jpeg,.png,.gif,.webp" multiple @change="handleFileSelected" style="display:none" />
           <template v-if="uploadedImages.length">
             <div class="preview-row">
               <div v-for="(img, i) in uploadedImages" :key="img.path" class="preview-item">
@@ -37,13 +45,13 @@
               </div>
             </div>
             <div class="upload-overlay">
-              <span class="upload-hint">已选 {{ uploadedImages.length }}/3 张，建议上传同一物品的不同角度（最多 3 张综合评分）</span>
+              <span class="upload-hint">已选 {{ uploadedImages.length }}/3 张，可继续点击或拖入；建议上传同一物品的不同角度</span>
             </div>
           </template>
           <template v-else>
             <el-icon :size="40"><UploadFilled /></el-icon>
-            <span class="upload-text">点击上传图片（最多 3 张）</span>
-            <span class="upload-hint">支持 JPG、PNG、GIF、WebP；多图将综合评分</span>
+            <span class="upload-text">点击或拖拽图片到这里（最多 3 张）</span>
+            <span class="upload-hint">支持 JPG、PNG、GIF、WebP，单张 ≤ 5MB；多图将综合评分</span>
           </template>
         </div>
       </div>
@@ -74,7 +82,7 @@
 
       <!-- 匹配按钮 -->
       <div class="match-btn-wrap">
-        <el-button type="primary" size="large" :loading="matching" @click="doMatch" :disabled="!imagePath && !text.trim()" class="match-btn">
+        <el-button type="primary" size="large" :loading="matching" @click="doMatch" :disabled="!uploadedImages.length && !text.trim()" class="match-btn">
           <el-icon><Connection /></el-icon>
           {{ matching ? 'AI 匹配中...' : '开始智能匹配' }}
         </el-button>
@@ -173,12 +181,15 @@ const categories = ref([])
 // v3.6.0：多图 [{ path: 临时文件名, previewUrl: 本地预览 }]
 const uploadedImages = ref([])
 const fileInput = ref(null)
+// v3.7.3：拖拽高亮（用 dragDepth 计数，避免经过子元素时闪烁）
+const isDragging = ref(false)
 const results = ref([])
 const matching = ref(false)
 const searched = ref(false)
 // 图例初值仅用于首帧渲染，命中后以后端 legend 为准（v3.5.0 起后端恒返回）
 const legend = ref({ high: 0.75, mid: 0.5 })
 let autoRan = false
+let dragDepth = 0
 
 // 已输入字符数（与 el-input show-word-limit / 模型窗口同口径：中文一字一字符）
 const textCharCount = computed(() => (text.value || '').length)
@@ -195,24 +206,91 @@ const evidenceColor = (level) => EVIDENCE_LEVEL_MAP[level]?.color || '#9E9E9E'
 
 const triggerUpload = () => { fileInput.value?.click() }
 
-const handleFileSelected = async (e) => {
-  const file = e.target.files[0]
-  if (!file) return
-  if (uploadedImages.value.length >= MAX_IMAGES) {
-    ElMessage.warning(`最多上传 ${MAX_IMAGES} 张图片`)
-    return
-  }
+// ---- v3.7.3：拖拽上传 ----
+const IMAGE_EXT = ['jpg', 'jpeg', 'png', 'gif', 'webp']
+// 与后端 MAX_UPLOAD_SIZE（默认 5MB）一致；后端改配置时这里要同步
+const MAX_FILE_SIZE = 5 * 1024 * 1024
+
+const onDragOver = (e) => { e.dataTransfer.dropEffect = 'copy' }
+const onDragEnter = () => {
+  dragDepth += 1
+  isDragging.value = true
+}
+const onDragLeave = () => {
+  // 进入子元素也会触发 dragleave，用深度计数抵消，否则高亮会闪
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) isDragging.value = false
+}
+const onDrop = (e) => {
+  dragDepth = 0
+  isDragging.value = false
+  handleFiles(e.dataTransfer?.files)
+}
+
+const isSupportedImage = (file) => {
+  const ext = (file.name.split('.').pop() || '').toLowerCase()
+  return IMAGE_EXT.includes(ext)
+}
+
+const uploadOne = async (file) => {
   const previewUrl = URL.createObjectURL(file)
   try {
     const res = await tempUpload(file)
     uploadedImages.value.push({ path: res.path, previewUrl })
-    ElMessage.success(`图片 ${uploadedImages.value.length}/${MAX_IMAGES} 已就绪`)
+    return true
   } catch {
     URL.revokeObjectURL(previewUrl)
-    ElMessage.error('图片上传失败')
-  } finally {
-    if (fileInput.value) fileInput.value.value = ''
+    return false
   }
+}
+
+/**
+ * 统一处理「点击选择」与「拖拽」的入口。
+ * 一次可接收多张（点击已加 multiple），按剩余名额截断，逐张校验类型与大小。
+ */
+const handleFiles = async (fileList) => {
+  const files = Array.from(fileList || [])
+  if (!files.length) return
+
+  const room = MAX_IMAGES - uploadedImages.value.length
+  if (room <= 0) {
+    ElMessage.warning(`最多上传 ${MAX_IMAGES} 张图片`)
+    return
+  }
+
+  const accepted = []
+  for (const file of files) {
+    if (accepted.length >= room) break
+    if (!isSupportedImage(file)) {
+      ElMessage.warning(`${file.name} 不是支持的图片格式`)
+      continue
+    }
+    if (file.size > MAX_FILE_SIZE) {
+      ElMessage.warning(`${file.name} 超过 ${MAX_FILE_SIZE / 1024 / 1024}MB`)
+      continue
+    }
+    accepted.push(file)
+  }
+  if (!accepted.length) return
+
+  let ok = 0
+  for (const file of accepted) {
+    if (await uploadOne(file)) ok += 1
+  }
+  if (ok) {
+    ElMessage.success(`已添加 ${ok} 张，共 ${uploadedImages.value.length}/${MAX_IMAGES} 张`)
+  } else {
+    ElMessage.error('图片上传失败')
+  }
+  if (files.length > room) {
+    ElMessage.warning(`最多 ${MAX_IMAGES} 张，已忽略多余的图片`)
+  }
+}
+
+const handleFileSelected = async (e) => {
+  await handleFiles(e.target.files)
+  // 允许再次选择同一个文件（清空 value 才会触发 change）
+  if (fileInput.value) fileInput.value.value = ''
 }
 
 const removeImage = (index) => {
@@ -263,8 +341,9 @@ const doMatch = async () => {
     else ElMessage.error('匹配失败，请重试')
   } finally {
     matching.value = false
-    // 临时图在匹配后被后端删除，本地状态一并清空
-    if (uploadedImages.value.length) clearAllImages()
+    // v3.7.3：后端不再删除临时图，这里也**保留**已选图片 ——
+    // 用户调整条件（换类别 / 补文字 / 切换目标池）后可直接再次匹配，无需重传。
+    // 只有 404（文件真的过期）才清空，见上面的 catch。
   }
 }
 </script>
@@ -332,6 +411,12 @@ const doMatch = async () => {
   justify-content: center; gap: var(--space-2); background: var(--neutral-50);
 }
 .upload-area:hover { border-color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
+/* v3.7.3：拖拽入区时给强反馈（虚线转实线，避免只在悬停色上微调看不出来） */
+.upload-area.is-dragging {
+  border-color: var(--el-color-primary);
+  border-style: solid;
+  background: var(--el-color-primary-light-9);
+}
 .upload-text { font-size: var(--text-md); color: var(--text-primary); font-weight: 500; }
 .upload-hint { font-size: var(--text-sm); color: var(--text-muted); }
 .upload-preview { max-width: 100%; max-height: 200px; object-fit: contain; border-radius: var(--radius-md); }

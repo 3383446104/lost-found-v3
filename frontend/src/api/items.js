@@ -24,11 +24,13 @@ export const deleteItem = (id) => request.delete(`/items/${id}`)
 export const matchItems = (data) => request.post('/items/match', data)
 
 // 临时上传
+// 单文件最大 5MB，全局 10s 超时在慢网下不够（v3.7.3 起拖拽可一次传多张，故放宽）
 export const tempUpload = (file) => {
   const formData = new FormData()
   formData.append('image', file)
   return request.post('/items/temp-upload', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 30000
   })
 }
 
