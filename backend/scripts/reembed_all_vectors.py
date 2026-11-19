@@ -52,6 +52,7 @@ if BACKEND_DIR not in sys.path:
 
 from app.database import vector_to_json  # noqa: E402
 from app.logger import logger  # noqa: E402
+from app.utils.text_clean import clean_title  # noqa: E402
 
 STATE_FILENAME = ".reembed_state.json"
 DEFAULT_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), STATE_FILENAME)
@@ -358,7 +359,8 @@ def run(
                 stats.no_text += 1
 
             # 标题向量（v3.7.0）：与全文同模型重算，保证「切模型后标题向量不残留旧空间」
-            title_src = (row["title"] or "").strip()
+            # v3.7.2：编码关键词化后的标题（与 api/items.py 发布/编辑口径一致）
+            title_src = clean_title(row["title"])
             if has_title_vec and title_src:
                 try:
                     updates["title_vector"] = vector_to_json(

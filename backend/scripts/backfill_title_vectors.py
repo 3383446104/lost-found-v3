@@ -39,6 +39,7 @@ os.chdir(BACKEND_DIR)
 
 from app.database import vector_to_json  # noqa: E402
 from app.logger import logger  # noqa: E402
+from app.utils.text_clean import clean_title  # noqa: E402
 
 
 def _to_ndarray(vec: Any) -> np.ndarray:
@@ -89,8 +90,13 @@ def backfill(db_path: str, encoder: Any, *, dry_run: bool = False,
                 stats["failed"] += 1
                 logger.warning(f"物品 {row['id']} 标题为空，跳过")
                 continue
+            # v3.7.2：标题向量编码的是**关键词化后**的文本（见 utils/text_clean）。
+            # 原始标题里「操场捡到/一个/宿舍」这类场景词会把物品词稀释成嵌合体，
+            # 实测「房卡」对「操场捡到一个宿舍房卡」只有 0.5621，而对无关的
+            # 「眼镜」有 0.7725 —— 正解排到噪声后面。清洗后 10 条查询 MRR 0.47→1.00。
+            keyword = clean_title(title)
             try:
-                vec = _to_ndarray(encoder.encode_text(title))
+                vec = _to_ndarray(encoder.encode_text(keyword))
             except Exception as e:
                 stats["failed"] += 1
                 logger.warning(f"物品 {row['id']} 标题编码失败: {e}")
@@ -101,6 +107,8 @@ def backfill(db_path: str, encoder: Any, *, dry_run: bool = False,
                     "UPDATE items SET title_vector=? WHERE id=?",
                     (vector_to_json(vec), int(row["id"])),
                 )
+            if keyword != title:
+                logger.info(f"物品 {row['id']} 标题关键词化: {title!r} -> {keyword!r}")
 
         if not dry_run:
             conn.commit()

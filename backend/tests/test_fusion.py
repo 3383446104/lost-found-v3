@@ -164,3 +164,64 @@ def test_compute_score_v2_matches_fusion(sim_tt, sim_title, sim_cross, literal, 
         lo=float(settings.MATCH_CROSS_REF_LO), hi=float(settings.MATCH_CROSS_REF_HI),
     )
     assert got == pytest.approx(expected, abs=1e-6)
+
+
+# --------------------------------------------------------------------------- #
+# explain：拆解必须是打分的**同一个公式**（2026-11-19）
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("ch", [
+    fusion.Channels(text=0.5, img=0.5, cross=0.5),
+    fusion.Channels(text=0.9, img=None, cross=0.0),
+    fusion.Channels(text=0.5, img=None, cross=None, cat_same=True, loc_same=False),
+    fusion.Channels(text=0.5, img=None, cross=None, literal=0.8, literal_scale=0.3),
+    fusion.Channels(text=None, img=0.7, cross=None, cat_same=False),
+])
+def test_explain_sums_to_score(ch):
+    """逐项贡献之和 == raw_sum；share 之和 == 1。"""
+    bd = fusion.explain(ch)
+    assert sum(it.value for it in bd["items"]) == pytest.approx(bd["raw_sum"], abs=1e-6)
+    assert bd["score"] == pytest.approx(fusion.fuse(ch), abs=1e-9)
+    if bd["raw_sum"]:
+        assert sum(it.share for it in bd["items"]) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_explain_clamp_flag():
+    bd = fusion.explain(fusion.Channels(text=1.0, img=None, cross=None, literal=1.0))
+    assert bd["score"] == 1.0
+    assert bd["raw_sum"] > 1.0
+    assert bd["clipped"] is True
+
+
+def test_explain_lists_only_available_channels():
+    bd = fusion.explain(fusion.Channels(text=0.5, img=None, cross=None))
+    assert [it.name for it in bd["items"]] == ["text"]
+    assert bd["items"][0].share == pytest.approx(1.0)
+
+
+def test_explain_priors_are_signed():
+    bd = fusion.explain(fusion.Channels(
+        text=0.5, img=None, cross=None, cat_same=False, loc_same=True))
+    by = {it.name: it for it in bd["items"]}
+    assert by["cat"].value == pytest.approx(-0.05)
+    assert by["loc"].value == pytest.approx(0.02)
+
+
+def test_match_detail_exposes_breakdown(monkeypatch):
+    """``compute_match_detail`` 必须把同一个分解透出给 API，否则前端/答辩看不到过程。"""
+    import numpy as np
+
+    from app.config import settings
+    monkeypatch.setattr(settings, "V2_TITLE_GATE", "literal")
+
+    v = np.ones(8, dtype=np.float32) / np.sqrt(8)
+    d = clip_service.compute_match_detail(
+        None, v, None, v,
+        cat1="证件", cat2="证件",
+        title_vec2=v, query_text="身份证",
+        target_title="身份证", target_desc="",
+        scoring_mode="v2",
+    )
+    bd = d["breakdown"]
+    assert bd["items"], "分解不能为空"
+    assert sum(it["value"] for it in bd["items"]) == pytest.approx(bd["raw_sum"], abs=1e-5)
+    assert bd["score"] == pytest.approx(d["score"], abs=1e-9)

@@ -188,3 +188,31 @@ def test_match_image_paths_more_than_3_422(client, make_user):
         headers=user["headers"],
     )
     assert resp.status_code == 422
+
+
+def test_match_image_only_without_text(client, make_user, create_item, approve_item):
+    """纯图匹配：**不带 text 也必须能匹配**，来源标记为 image。
+
+    WHY（2026-11-19）：前端按钮的 disabled 曾绑定一个不存在的 ``imagePath``，
+    实际退化成「只看文字」，用户只传图时按钮是灰的、点不动。后端一直支持纯图，
+    这里锁住契约 —— 不要给 /match 加「必须有文本」的前置校验。
+    """
+    user = make_user(username="mi_img_only")
+    owner = make_user(username="mi_img_owner")
+    item_id = create_item(owner["headers"], type="found", title="黑色钱包")
+    approve_item(item_id)
+
+    up = client.post("/api/items/temp-upload",
+                     files={"image": _png()}, headers=user["headers"])
+    assert up.status_code == 200
+    path = up.json()["path"]
+
+    resp = client.post(
+        "/api/items/match",
+        json={"image_path": path, "target_type": "found", "threshold": 0.0},
+        headers=user["headers"],
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["matches"], "纯图匹配不应返回空结果"
+    assert data["matches"][0]["match_source"] == "image"

@@ -5,7 +5,7 @@ from typing import Optional, Set
 
 class Settings(BaseSettings):
     APP_NAME: str = "校园失物检索平台"
-    APP_VERSION: str = "3.7.0"
+    APP_VERSION: str = "3.7.4"
     API_V1_STR: str = "/api"
 
     # 安全配置
@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     UPLOAD_FOLDER: str = "uploads"
     MAX_CONTENT_LENGTH: int = 16 * 1024 * 1024
     ALLOWED_EXTENSIONS: Set[str] = {"png", "jpg", "jpeg", "gif", "webp"}
+
+    # 临时匹配图保留时长（小时）。v3.7.3 起匹配后**不再立即删除** —— 用户常要
+    # 调整条件后重新匹配，每次重传会打断操作。改为按 TTL 惰性清理（每次上传时扫一次）。
+    # 置 0 表示永不清理（仅在明确要留档时使用，磁盘会持续增长）。
+    TEMP_IMAGE_TTL_HOURS: int = 24
 
     # 日志
     LOG_LEVEL: str = "INFO"
@@ -126,6 +131,15 @@ class Settings(BaseSettings):
     # v3.5.0 新增：自动推送总开关（Q2/D9，灰度期置 false）
     # ===================================================================== #
     AUTO_MATCH_ENABLED: bool = True
+
+    # ===================================================================== #
+    # 邮件推送的地点约束（v3.7.1）
+    #   自动匹配命中且过邮件阈值时，再判断两件物品是否同一地点；
+    #   明显不同地点则**不发邮件**（站内通知仍然保留，用户可自行核对）。
+    #   地点文本无法判断（任一方为空）时放行，避免漏推。
+    #   置 False 可整条回滚。
+    # ===================================================================== #
+    EMAIL_REQUIRE_SAME_LOCATION: bool = True
 
     # ===================================================================== #
     # v3.5.0 新增：前端图例（D4，随 /match 响应 legend 下发）

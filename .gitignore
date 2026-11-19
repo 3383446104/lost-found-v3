@@ -26,12 +26,14 @@ temp_*
 
 # 本地数据库（含真实业务数据，不入版本控制；开发库请本地生成）
 backend/lost_found.db
-backend/lost_found.db.bak-*
+# 通配而非仅 .bak-*：备份命名用过 .bak_v372 这类下划线，旧规则漏掉过一次
+backend/lost_found.db.bak*
 
 # 模型权重缓存（ViT-H-14 约 3.83GB，禁止入库）
 backend/models/
 
 # 测试与调试临时产物
+backend/.pytest_tmp*/
 backend/.junitxml/
 backend/_junit*.xml
 backend/_lead_run*.txt

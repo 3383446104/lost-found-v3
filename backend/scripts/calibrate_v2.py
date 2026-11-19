@@ -44,6 +44,7 @@ os.chdir(BACKEND_DIR)
 
 from app.clip_service import clip_service  # noqa: E402
 from app.config import settings  # noqa: E402
+from app.utils.text_clean import clean_title  # noqa: E402
 
 from calibrate_thresholds import (  # noqa: E402
     _candidate_key,
@@ -101,7 +102,8 @@ def _score(mode: str, cache: _EncoderCache, query: Dict[str, Any],
 
     title, desc = _split_title(target.get("text"))
     # 与线上一致：目标无全文向量时整条文本通道关闭（title_vector 只是全文的细化）
-    t_title_vec = cache.text(title) if (title and t_text is not None) else None
+    # v3.7.2：标题向量编码关键词化文本（api/items.py 同一口径，否则线上与标定不同源）
+    t_title_vec = cache.text(clean_title(title)) if (title and t_text is not None) else None
     lit, lit_scale = clip_service.literal_features(
         query.get("text") or "", title, desc)
     return clip_service.compute_score_v2(

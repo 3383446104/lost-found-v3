@@ -4,6 +4,7 @@ from typing import Optional
 from ..database import get_db_connection, json_to_vector, add_notification
 from ..clip_service import clip_service
 from ..utils.email_utils import send_match_notification
+from ..utils.place import same_place
 from ..utils.time_utils import days_since_utc
 from ..logger import logger
 from ..config import settings, match_threshold
@@ -157,7 +158,9 @@ def auto_match_and_notify(new_item_id: int, item_type: str) -> None:
                     'basis': detail["basis"],
                     'target_user_id': target['user_id'],
                     'target_title': target['title'],
+                    'target_location': target['location'],
                     'new_item_title': new_item['title'],
+                    'new_item_location': new_item['location'],
                 })
 
         if not matches:
@@ -204,6 +207,22 @@ def auto_match_and_notify(new_item_id: int, item_type: str) -> None:
         # v3.7.0：邮件阈值按打分口径分派（legacy / v2 各一套标定值）
         email_threshold = match_threshold("email")
         for match in matches:
+            # --- 邮件地点约束（v3.7.1）---
+            # 同一条匹配会对「双方」各发一封邮件，地点判断只需做一次。
+            # 判定为 False（明确不同地点）→ 两封邮件都不发；站内通知保留。
+            # 判定为 None（任一方未填地点）→ 无法判断，放行，避免漏推。
+            email_allowed = True
+            if settings.EMAIL_REQUIRE_SAME_LOCATION:
+                verdict = same_place(match.get('new_item_location'), match.get('target_location'))
+                if verdict is False:
+                    email_allowed = False
+                    logger.info(
+                        "地点不同，跳过邮件推送：物品 %s（%s）↔ 物品 %s（%s），相似度 %.2f%%",
+                        new_item_id, match.get('new_item_location') or '未填',
+                        match.get('target_title'), match.get('target_location') or '未填',
+                        match['similarity'] * 100,
+                    )
+
             # --- 通知目标物品的拥有者（已有物品被匹配） ---
             try:
                 target_title = f"[匹配通知] 您的物品 '{match['target_title']}' 有新匹配"
@@ -216,7 +235,7 @@ def auto_match_and_notify(new_item_id: int, item_type: str) -> None:
 
                 target_user = users.get(match['target_user_id'])
                 # 邮件触发同样用「判定分」比阈值（与当前口径同尺度）
-                if target_user and target_user.get('email') and \
+                if target_user and target_user.get('email') and email_allowed and \
                         match['content_score'] >= email_threshold:
                     send_match_notification(
                         email=target_user['email'],
@@ -245,7 +264,7 @@ def auto_match_and_notify(new_item_id: int, item_type: str) -> None:
                 add_notification(new_item['user_id'], new_title, new_content, new_link)
 
                 # 邮件触发同样用「判定分」比阈值（与当前口径同尺度）
-                if new_item_owner and new_item_owner.get('email') and \
+                if new_item_owner and new_item_owner.get('email') and email_allowed and \
                         match['content_score'] >= email_threshold:
                     send_match_notification(
                         email=new_item_owner['email'],

@@ -1,6 +1,7 @@
 # app/api/items.py
 import os
 import json
+import time
 import uuid
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Request
@@ -13,6 +14,7 @@ from ..dependencies.auth import get_current_user, resolve_optional_viewer
 from ..utils.file import allowed_file
 from ..utils.privacy import mask_phone
 from ..utils.time_utils import format_beijing_time, days_since_utc
+from ..utils.text_clean import clean_title
 
 
 def _is_claim_party(item_id: int, user_id: Optional[int]) -> bool:
@@ -125,6 +127,40 @@ def delete_file_if_exists(file_path: str):
 
 def is_temp_file(file_path: str) -> bool:
     return file_path and os.path.basename(file_path).startswith("temp_")
+
+
+def purge_stale_temp_files() -> int:
+    """清理超过 ``TEMP_IMAGE_TTL_HOURS`` 的临时匹配图，返回删除数量。
+
+    WHY（v3.7.3）：匹配后**不再立即删除**临时图 —— 用户经常要改条件（换类别、
+    补文字）后重新匹配，每次都要重传会打断操作。但也不能无限堆积，故改为
+    **惰性清理**：每次 ``/temp-upload`` 顺带扫一次目录。成本只是几十个文件的
+    ``listdir``，比挂定时任务简单，也不会在没人用的时候空转。
+    """
+    ttl_hours = int(getattr(settings, "TEMP_IMAGE_TTL_HOURS", 24) or 0)
+    if ttl_hours <= 0:
+        return 0
+    cutoff = time.time() - ttl_hours * 3600
+    removed = 0
+    try:
+        for name in os.listdir(settings.UPLOAD_FOLDER):
+            if not name.startswith("temp_"):
+                continue
+            full = os.path.join(settings.UPLOAD_FOLDER, name)
+            try:
+                if os.path.isfile(full) and os.path.getmtime(full) < cutoff:
+                    os.remove(full)
+                    removed += 1
+            except OSError:
+                continue
+    except FileNotFoundError:
+        return 0
+    except OSError as e:
+        logger.warning(f"清理临时图片失败: {e}")
+        return removed
+    if removed:
+        logger.info(f"清理过期临时图片 {removed} 个（TTL={ttl_hours}h）")
+    return removed
 
 
 # ---------- v3.6.0 多图辅助 ----------
@@ -246,8 +282,12 @@ async def create_item(
         try:
             text_vector = await run_in_threadpool(clip_service.get_text_feature, full_text)
             # v3.7.0：标题单独编码。全文向量会被描述稀释，标题才是「是什么」。
-            if (title or "").strip():
-                title_vector = await run_in_threadpool(clip_service.get_text_feature, title.strip())
+            # v3.7.2：编码的是**关键词化**后的标题 —— 原始标题里的场景词
+            # （操场/捡到/一个）会把物品词稀释成嵌合体，实测会让正解余弦
+            # 低于无关项（房卡 0.5621 vs 眼镜 0.7725）。见 utils/text_clean。
+            keyword = clean_title(title)
+            if keyword:
+                title_vector = await run_in_threadpool(clip_service.get_text_feature, keyword)
         except Exception as e:
             for p in saved_paths:
                 delete_file_if_exists(p)
@@ -743,8 +783,10 @@ async def update_item(
         try:
             text_vector = await run_in_threadpool(clip_service.get_text_feature, full_text)
             # v3.7.0：标题改了就同步重算标题向量，否则 v2 会拿旧标题向量打分。
-            if (title or "").strip():
-                title_vector = await run_in_threadpool(clip_service.get_text_feature, title.strip())
+            # v3.7.2：与发布一致，编码关键词化后的标题。
+            keyword = clean_title(title)
+            if keyword:
+                title_vector = await run_in_threadpool(clip_service.get_text_feature, keyword)
         except Exception as e:
             for p in saved_new:
                 delete_file_if_exists(p)
@@ -850,7 +892,6 @@ async def match_items(req: MatchRequest, current_user: dict = Depends(get_curren
     if req.target_type not in ('lost', 'found'):
         raise HTTPException(400, "target_type 必须为 'lost' 或 'found'")
 
-    temp_paths: List[str] = []
     valid_paths: List[str] = []
     for p in query_paths:
         filename = os.path.basename(p)
@@ -863,8 +904,6 @@ async def match_items(req: MatchRequest, current_user: dict = Depends(get_curren
                 continue
             raise HTTPException(404, "图片文件不存在")
         valid_paths.append(full)
-        if is_temp_file(full):
-            temp_paths.append(full)
 
     query_img_vec = None
     query_text_vec = None
@@ -961,6 +1000,9 @@ async def match_items(req: MatchRequest, current_user: dict = Depends(get_curren
                     k: (round(v, 6) if isinstance(v, float) else v)
                     for k, v in detail["channels"].items()
                 },
+                # 加权融合的逐项贡献（v2 口径才有；legacy 为 None）。
+                # 前端可忽略，但答辩/排错时能直接看到「分数是怎么加出来的」。
+                'breakdown': detail.get("breakdown"),
                 'match_source': match_source,
                 'created_at': item['created_at'],
             })
@@ -983,9 +1025,9 @@ async def match_items(req: MatchRequest, current_user: dict = Depends(get_curren
             f"skipped={skipped}"
         )
 
-    for p in temp_paths:
-        delete_file_if_exists(p)
-
+    # v3.7.3：**不再删除**本次用到的临时图。用户经常要改条件（换类别 / 补文字）
+    # 后立刻再匹配一次，每次重传都会打断操作；前端也据此保留预览。
+    # 过期文件由 purge_stale_temp_files() 按 TEMP_IMAGE_TTL_HOURS 惰性清理。
     return {
         "matches": results[:20],
         "legend": resolve_legend(),
@@ -1000,7 +1042,12 @@ async def temp_upload(
     image: UploadFile = File(...),
     current_user: dict = Depends(get_current_user)
 ):
-    """临时上传图片（供匹配使用），文件将在匹配后自动删除"""
+    """临时上传图片（供匹配使用）。
+
+    v3.7.3 起文件**不在匹配后删除**：用户常要改条件（换类别 / 补文字）后重匹配，
+    每次重传会打断操作。改为保留，并按 ``TEMP_IMAGE_TTL_HOURS``（默认 24h）
+    惰性清理 —— 每次上传顺带扫一次目录，无需定时任务。
+    """
     if not image or not image.filename:
         raise HTTPException(400, "请选择图片")
     content = await image.read()
@@ -1008,6 +1055,8 @@ async def temp_upload(
         raise HTTPException(400, "文件类型不支持")
     if len(content) > MAX_UPLOAD_SIZE:
         raise HTTPException(400, f"图片大小不能超过 {MAX_UPLOAD_SIZE//1024//1024}MB")
+
+    purge_stale_temp_files()
 
     ext = os.path.splitext(image.filename)[1][1:].lower()
     temp_filename = f"temp_{uuid.uuid4().hex}.{ext}" if ext else f"temp_{uuid.uuid4().hex}"

@@ -9,7 +9,7 @@ v3.5.0 起 ``CLIPService`` 不再直接持有具体模型，而是作为**兼容
 monkeypatch 这些方法名来阻断真实模型加载，**改名即测试全红**。
 ``clip_service`` 仍是模块级单例名。
 """
-from typing import Optional
+from typing import Any, Optional
 
 import re
 import threading
@@ -343,12 +343,14 @@ class CLIPService:
             }
 
         literal, literal_scale = self.literal_features(query_text, target_title, target_desc)
-        score = self.compute_score_v2(
+        breakdown = self.compute_score_v2(
             sim_tt=sim_tt, sim_title=sim_title, sim_ii=sim_ii,
             sim_t2i=sim_t2i, sim_i2t=sim_i2t,
             cat1=cat1, cat2=cat2, loc1=loc1, loc2=loc2,
             literal=literal, literal_scale=literal_scale,
+            return_breakdown=True,
         )
+        score = breakdown["score"]
         evidence = self.build_evidence(sim_ii, sim_tt, sim_cross)
         # v2 是**单一分数**体系，等级必须由该分数决定，否则会出现
         # 「69.7% + 高度疑似」这种自相矛盾的组合：build_evidence 的等级来自
@@ -367,6 +369,14 @@ class CLIPService:
             # v2 只有**一个**分数：展示分不再另取「最强通道」，否则又回到
             # 「用户看到的分 ≠ 判定用的分」的老问题（房卡：展示 0.7569 / 判定 0.5677）。
             "reference_score": score,
+            # 逐项贡献：Score = Σ items.value（裁剪前即 raw_sum）。
+            # 让「为什么是这个分」可回答，而不只是看到一个综合百分比。
+            "breakdown": {
+                "score": breakdown["score"],
+                "raw_sum": breakdown["raw_sum"],
+                "clipped": breakdown["clipped"],
+                "items": [it.as_dict() for it in breakdown["items"]],
+            },
         }
 
     # ------------------------------------------------------------------ #
@@ -479,7 +489,8 @@ class CLIPService:
         literal: float = 0.0,
         literal_scale: float = 1.0,
         title_gate: Optional[str] = None,
-    ) -> float:
+        return_breakdown: bool = False,
+    ) -> Any:
         """v2 单分数：可用通道加权平均 + 字面加分（封顶 1.0）。
 
         从 v3.7.0 起**只做参数装配**，算法本体在
@@ -515,7 +526,10 @@ class CLIPService:
             hi=float(settings.MATCH_CROSS_REF_HI),
             weights=weights,
         )
-        return fusion.fuse(ch, weights)
+        # explain() 与 fuse() 同源：默认仍返回 float，保持既有调用方不变；
+        # return_breakdown=True 时返回含逐项贡献的 dict（/match 与答辩演示用）。
+        result = fusion.explain(ch, weights)
+        return result if return_breakdown else result["score"]
 
     def build_evidence(
         self,

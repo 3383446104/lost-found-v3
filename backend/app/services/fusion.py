@@ -179,19 +179,102 @@ def base_score(ch: Channels, weights: FusionWeights = DEFAULT_WEIGHTS) -> float:
     return sum(w * s for w, s in usable) / sum(w for w, _ in usable)
 
 
-def fuse(ch: Channels, weights: FusionWeights = DEFAULT_WEIGHTS) -> float:
-    """二级：证据级加权，输出判定分 ∈ [0, 1]（式 4-4）。"""
-    score = base_score(ch, weights)
+@dataclass(frozen=True)
+class Contribution:
+    """单项证据对判定分的**实际贡献**（答辩演示 / 调参排错用）。
+
+    ``value`` 是已经进入分数的量，所有项 ``value`` 之和 == ``raw_sum``；
+    ``share`` = ``value / raw_sum``，即该项占最终得分的比例。
+
+    - 加权平均项：``value = w·s / Σw``（分母只累加可用通道）
+    - 先验/字面项：``value`` 就是偏置本身，``weight`` 仅记录标称权重
+    """
+
+    name: str
+    label: str
+    raw: float
+    weight: float
+    value: float
+    share: float
+
+    def as_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "label": self.label,
+            "raw": round(self.raw, 6),
+            "weight": self.weight,
+            "value": round(self.value, 6),
+            "share": round(self.share, 6),
+        }
+
+
+def explain(ch: Channels, weights: FusionWeights = DEFAULT_WEIGHTS) -> dict:
+    """把判定分拆成逐项贡献。**公式与 :func:`fuse` 同源，不另写一套**。
+
+    为什么需要可见的中间量（2026-11-19）：融合分本身不回答「为什么是这个分」。
+    线上日志原先只打一个综合分，排错时无法回答「哪个通道在拖后腿」；答辩
+    现场也需要能指着某一项说「文本通道贡献 0.36，跨模态是负贡献」。
+
+    Returns:
+        ``{score, raw_sum, clipped, items}``
+        - ``raw_sum``：裁剪前总分（Σ items.value）
+        - ``clipped``：是否被 clamp 到 [0, 1]（供展示层提示「触顶」）
+    """
+    pairs = (
+        ("text", "文本语义", weights.w_text, ch.text),
+        ("img", "图像相似", weights.w_img, ch.img),
+        ("cross", "跨模态", weights.w_cross, ch.cross),
+    )
+    usable = [(n, l, w, s) for n, l, w, s in pairs if s is not None and w > 0]
+    wsum = sum(w for _, _, w, _ in usable)
+
+    rows = []  # (name, label, raw, weight, value)
+    if wsum > 0:
+        rows = [(n, l, float(s), float(w), w * s / wsum) for n, l, w, s in usable]
 
     if ch.cat_same is not None:
-        score += weights.cat_same if ch.cat_same else weights.cat_diff
+        rows.append((
+            "cat", "类别", 1.0 if ch.cat_same else 0.0, 0.0,
+            weights.cat_same if ch.cat_same else weights.cat_diff,
+        ))
     if ch.loc_same is not None:
-        score += weights.loc_same if ch.loc_same else weights.loc_diff
+        rows.append((
+            "loc", "地点", 1.0 if ch.loc_same else 0.0, 0.0,
+            weights.loc_same if ch.loc_same else weights.loc_diff,
+        ))
 
     lit = max(0.0, min(1.0, ch.literal))
-    score += weights.literal_bonus * lit * max(0.0, min(1.0, ch.literal_scale))
+    # 只在**真有命中**时列出：0 贡献的项不解释任何分数，列出来只会干扰阅读
+    # （否则每条结果都带一行「字面命中 0.0000 0.0%」，反而看不出重点）。
+    if weights.literal_bonus and lit > 0:
+        rows.append((
+            "literal", "字面命中", lit, float(weights.literal_bonus),
+            weights.literal_bonus * lit * max(0.0, min(1.0, ch.literal_scale)),
+        ))
 
-    return round(max(0.0, min(1.0, score)), 6)
+    raw_sum = sum(r[4] for r in rows)
+    items = [
+        Contribution(
+            name=n, label=l, raw=raw, weight=w, value=round(v, 6),
+            share=(v / raw_sum) if raw_sum else 0.0,
+        )
+        for n, l, raw, w, v in rows
+    ]
+    score = round(max(0.0, min(1.0, raw_sum)), 6)
+    return {
+        "score": score,
+        "raw_sum": round(raw_sum, 6),
+        "clipped": score != round(raw_sum, 6),
+        "items": items,
+    }
+
+
+def fuse(ch: Channels, weights: FusionWeights = DEFAULT_WEIGHTS) -> float:
+    """二级：证据级加权，输出判定分 ∈ [0, 1]（式 4-4）。
+
+    实现**委托给** :func:`explain`，确保「打分」与「拆解」永远不会漂移成两套公式。
+    """
+    return explain(ch, weights)["score"]
 
 
 def fuse_sims(weights: FusionWeights = DEFAULT_WEIGHTS, **sims) -> float:
